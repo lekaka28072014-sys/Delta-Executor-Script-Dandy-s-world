@@ -14,6 +14,17 @@ local flags = { master = false, shelter = false, tasks = false, loot = false, vi
 local alive = true
 local conns = {}
 
+-- слова, которые чаще всего дают ложные совпадения на деталях/кнопках/декоре
+local IGNORE_WORDS = {
+	"button", "btn", "light", "lamp", "bulb", "neon", "glow",
+	"door", "frame", "wall", "floor", "ceiling", "roof", "shaft",
+	"hitbox", "trigger", "zone", "area", "bounds", "collider",
+	"decoy", "fake", "dummy", "spawn", "icon", "ui", "billboard",
+	"indicator", "arrow", "sign", "label", "text", "handle",
+	"rail", "wire", "cable", "pipe", "bolt", "screw", "spring",
+	"panel", "call", "screen", "display", "camera", "sensor"
+}
+
 -- контейнер, который Delta не сбрасывает вместе с PlayerGui
 local function safeParent()
 	if gethui then
@@ -44,8 +55,25 @@ local function hrp()
 end
 
 local function tagOf(inst)
+	if not inst or not inst.Name then return nil end
 	local n = string.lower(inst.Name)
 	local function has(w) return string.find(n, w, 1, true) ~= nil end
+
+	-- отсекаем явные ложные совпадения по именам деталей/кнопок/зон/декора
+	for _, bad in ipairs(IGNORE_WORDS) do
+		if has(bad) then
+			return nil
+		end
+	end
+
+	-- для одиночных BasePart без ProximityPrompt не берём случайный декор/пол/стену
+	if inst:IsA("BasePart") then
+		local hasPrompt = inst:FindFirstChildWhichIsA("ProximityPrompt", true) ~= nil
+		if not hasPrompt and not (has("enemy") or has("twisted") or has("capsule") or has("bandage") or has("healthkit")) then
+			return nil
+		end
+	end
+
 	if has("enemy") or has("twisted") then return "enemy" end
 	if has("shelf") or has("locker") then return "cover" end
 	if has("generator") or has("machine") then return "task" end
@@ -101,8 +129,9 @@ local function nearest(kinds, maxDist)
 	local origin = root.Position
 	for _, e in ipairs(cache) do
 		if kinds[e.kind] and e.inst.Parent then
-			local pos = pivotPos(e.inst) or e.pos
-			local d = (pos - origin).Magnitude
+			local livePos = pivotPos(e.inst) or e.pos
+			e.pos = livePos
+			local d = (livePos - origin).Magnitude
 			if d < bestD then best, bestD = e, d end
 		end
 	end
@@ -115,25 +144,50 @@ local function setOf(...)
 	return t
 end
 
+-- форматирование цели для отладки в строке статуса
+local function fmtTarget(entry, dist)
+	if not entry or not entry.inst then return "нет цели" end
+	local name = tostring(entry.inst.Name)
+	if #name > 18 then
+		name = string.sub(name, 1, 17) .. "…"
+	end
+	local dStr = (typeof(dist) == "number" and dist < math.huge)
+		and string.format("%.1fst", dist)
+		or "?st"
+	return string.format("[%s] %s (%s)", entry.kind, name, dStr)
+end
+
 -- короткий шаг твином: приоритеты успевают перехватить движение
 local function stepTo(worldPos)
 	local root = hrp()
 	if not root or not worldPos then return true end
 	local delta = worldPos - root.Position
 	local dist = delta.Magnitude
-	if dist < 3.5 then return true end
+	if dist < 4.5 then return true end
+
 	local dest = root.Position + delta.Unit * math.min(STEP, dist)
-	local dur = math.clamp((dest - root.Position).Magnitude / SPEED, 0.08, 0.7)
+	local dur = math.clamp((dest - root.Position).Magnitude / SPEED, 0.08, 0.5)
 	local arrived = false
+
 	local ok = pcall(function()
+		local wasAnchored = root.Anchored
 		root.Anchored = true
-		local tw = TweenService:Create(root, TweenInfo.new(dur, Enum.EasingStyle.Linear), { CFrame = CFrame.new(dest) })
+		local tw = TweenService:Create(
+			root,
+			TweenInfo.new(dur, Enum.EasingStyle.Linear),
+			{ CFrame = CFrame.new(dest) }
+		)
 		tw:Play()
 		tw.Completed:Wait()
+		root.Anchored = wasAnchored
 		arrived = true
 	end)
-	pcall(function() root.Anchored = false end)
-	return ok and arrived and (root.Position - worldPos).Magnitude < 3.5
+
+	pcall(function()
+		if root and root.Anchored then root.Anchored = false end
+	end)
+
+	return ok and arrived and ((root.Position - worldPos).Magnitude < 4.5)
 end
 
 local function firePrompt(inst)
@@ -266,7 +320,7 @@ gui.Parent = parent
 
 local frame = Instance.new("Frame")
 frame.Name = "Main"
-frame.Size = UDim2.fromOffset(232, 268)
+frame.Size = UDim2.fromOffset(232, 274)
 frame.Position = UDim2.new(0, 24, 0.25, 0)
 frame.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
 frame.BorderSizePixel = 0
@@ -329,9 +383,10 @@ local closeBtn = iconBtn("×", -26)
 local status = Instance.new("TextLabel")
 status.BackgroundColor3 = Color3.fromRGB(22, 23, 30)
 status.Position = UDim2.fromOffset(8, 38)
-status.Size = UDim2.new(1, -16, 0, 24)
+status.Size = UDim2.new(1, -16, 0, 30)
 status.Font = Enum.Font.Gotham
-status.TextSize = 12
+status.TextSize = 11
+status.TextWrapped = true
 status.TextColor3 = Color3.fromRGB(176, 196, 255)
 status.Text = "Ожидание"
 status.Parent = frame
@@ -340,8 +395,8 @@ Instance.new("UICorner", status).CornerRadius = UDim.new(0, 6)
 local body = Instance.new("Frame")
 body.Name = "Body"
 body.BackgroundTransparency = 1
-body.Position = UDim2.fromOffset(8, 70)
-body.Size = UDim2.new(1, -16, 1, -78)
+body.Position = UDim2.fromOffset(8, 76)
+body.Size = UDim2.new(1, -16, 1, -84)
 body.Parent = frame
 
 local layout = Instance.new("UIListLayout")
@@ -419,7 +474,7 @@ minBtn.MouseButton1Click:Connect(function()
 	collapsed = not collapsed
 	body.Visible = not collapsed
 	status.Visible = not collapsed
-	frame.Size = collapsed and UDim2.fromOffset(232, 32) or UDim2.fromOffset(232, 268)
+	frame.Size = collapsed and UDim2.fromOffset(232, 32) or UDim2.fromOffset(232, 274)
 	minBtn.Text = collapsed and "+" or "–"
 end)
 
@@ -429,93 +484,4 @@ do
 	header.InputBegan:Connect(function(input)
 		local t = input.UserInputType
 		if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
-			drag, start, origin = true, input.Position, frame.Position
-		end
-	end)
-	header.InputEnded:Connect(function(input)
-		local t = input.UserInputType
-		if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then drag = false end
-	end)
-	conns[#conns + 1] = UserInputService.InputChanged:Connect(function(input)
-		if not drag then return end
-		local t = input.UserInputType
-		if t ~= Enum.UserInputType.MouseMovement and t ~= Enum.UserInputType.Touch then return end
-		local d = input.Position - start
-		frame.Position = UDim2.new(origin.X.Scale, origin.X.Offset + d.X, origin.Y.Scale, origin.Y.Offset + d.Y)
-	end)
-end
-
-local function stop()
-	if not alive then return end
-	alive = false
-	flags.master, flags.shelter, flags.visual = false, false, false
-	clearMarks()
-	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
-	pcall(function()
-		local root = hrp()
-		if root then root.Anchored = false end
-		local human = hum()
-		if human then human.WalkSpeed = baseSpeed end
-	end)
-	gui:Destroy()
-end
-closeBtn.MouseButton1Click:Connect(stop)
-
--- главный цикл: один проход, жёсткий приоритет
-task.spawn(function()
-	while alive do
-		local acted = false
-		if flags.master then
-			if flags.shelter then
-				local threat = nearest(setOf("enemy"), THREAT_DIST)
-				if threat then
-					setStatus("Прячусь")
-					local cover = nearest(setOf("cover"), 180)
-					if cover then stepTo(cover.pos + Vector3.new(0, 1.5, 0)) end
-					acted = true
-				end
-			end
-			if not acted and flags.loot and healthLow() then
-				setStatus("Сбор")
-				if not useMedkit() then
-					local kit = nearest(setOf("heal"), 500)
-					if kit then
-						if stepTo(kit.pos + Vector3.new(0, 2, 0)) then firePrompt(kit.inst) end
-					end
-				end
-				acted = true
-			end
-			if not acted and flags.loot then
-				local item = nearest(setOf("item", "heal"), 500)
-				if item then
-					setStatus("Сбор")
-					if stepTo(item.pos + Vector3.new(0, 2, 0)) then firePrompt(item.inst) end
-					acted = true
-				end
-			end
-			if not acted and flags.tasks then
-				local job = nearest(setOf("task"), 600)
-				if job then
-					setStatus("Задача")
-					if stepTo(job.pos + Vector3.new(0, 2, 0)) then
-						firePrompt(job.inst)
-						fireTestRemote()
-					end
-					acted = true
-				end
-			end
-			if not acted then
-				local door = nearest(setOf("exit"), 900)
-				if door then
-					setStatus("Ожидание")
-					stepTo(door.pos + Vector3.new(0, 2, 0))
-				else
-					setStatus("Ожидание")
-				end
-			end
-		else
-			setStatus("Ожидание")
-		end
-		task.wait(flags.master and 0.12 or 0.35)
-	end
-end)
+			drag
